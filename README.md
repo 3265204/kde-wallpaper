@@ -21,29 +21,35 @@ KDE Plasma 6 的壁纸联动工具。使用 Wallpaper Engine 插件的 Workshop 
 
 ## 安装
 
-先在 KDE 会话中安装依赖，启用 Wallpaper Engine 插件并建好希望自动同步的播放列表。安装脚本默认只预览，实际写入时会备份已有脚本和 systemd 文件，并保留已有配置。
+在 Arch Linux 启用 multilib、升级系统后安装官方依赖。
 
 ```sh
-python install.py
-python install.py --apply
+sudo pacman -S --needed - < packages-arch.txt
 ```
 
-列出本机的播放列表。
+另行按照 [Wallpaper Engine 插件上游说明](https://github.com/CaptSilver/wallpaper-engine-kde-plugin) 安装插件并启用壁纸。可使用 `python doctor.py` 检查命令和插件，Plasma 会话内使用 `python doctor.py --session` 同时校验 D-Bus 接口。
+
+```sh
+python install.py           # 预览
+python install.py --apply   # 复制文件并保留已有配置
+```
+
+在插件中建好希望自动同步的播放列表，再配置其 ID。
 
 ```sh
 ~/.local/bin/wallpaper-workshop-sync --list-playlists
+~/.local/bin/wallpaper-workshop-sync --set-playlist ID
 ```
 
-将要管理的列表 ID 填入 `~/.config/kde-wallpaper/workshop-sync.json` 的 `playlist_id`。尚未配置时同步服务安全退出。另一份设置 `~/.config/monet-wallpaper/settings.json` 默认使用系统的 BreezeDark 方案，可将 base_scheme 改为已安装的 WhiteSurDark 等色彩方案。
+设置保存在 `~/.config/kde-wallpaper/workshop-sync.json`。尚未配置时同步服务安全退出。另一份设置 `~/.config/monet-wallpaper/settings.json` 默认使用 BreezeDark 方案，亦可使用已安装的 WhiteSurDark 等色彩方案。
 
-检查插件和 Matugen 后再按需启用四项主要触发器。
+检查依赖并一键启用四项主要触发器。
 
 ```sh
-systemctl --user daemon-reload
-systemctl --user enable --now wallpaper-display-guard.service
-systemctl --user enable --now monet-wallpaper.path wallpaper-workshop-sync.path
-systemctl --user enable --now wallpaper-health-guard.timer
+python install.py --apply --enable
 ```
+
+也可以通过 [arch-dotfiles](https://github.com/3265204/arch-dotfiles) 的 bootstrap.py 联动安装并恢复个人主题和播放列表。
 
 两个 path 单元监听默认 Steam 库 ~/.local/share/Steam。使用其他库时可启用相应的 `monet-wallpaper.timer`、`wallpaper-workshop-sync.timer` 或调整 path 单元。健康守护检测到连续两次主线程无响应时可能重启 plasmashell，含五分钟冷却。
 
@@ -58,3 +64,10 @@ systemctl --user stop wallpaper-display-guard.service wallpaper-health-guard.tim
 ```
 
 四个脚本从本机已经使用的版本整理而来。独立项目增加了可配置播放列表、标准 KDE 配色方案查找和安装备份机制。已验证四个 Python 脚本语法、九个 systemd 单元、隔离目录安装与备份、指定播放列表同步，以及真实 FFmpeg + Matugen 对测试图片的取色、缓存和 BreezeDark 方案渲染。独立安装及触发器组合还需要在干净的 Plasma 会话做完整验证。
+
+## 自检
+
+```sh
+python -m unittest discover -s tests -v
+python doctor.py --session
+```

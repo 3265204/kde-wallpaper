@@ -6,6 +6,8 @@ import filecmp
 import os
 from pathlib import Path
 import shutil
+import subprocess
+import sys
 import tempfile
 
 ROOT = Path(__file__).resolve().parent
@@ -63,5 +65,17 @@ if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--home", type=Path, default=Path.home(), help="目标用户目录")
     parser.add_argument("--apply", action="store_true", help="实际写入文件（默认仅预览）")
+    parser.add_argument("--enable", action="store_true", help="安装后检查当前 KDE 会话并启用四项触发器")
     args = parser.parse_args()
-    install(args.home.expanduser().resolve(), args.apply)
+    home = args.home.expanduser().resolve()
+    if args.enable and (not args.apply or home != Path.home().resolve()):
+        parser.error("--enable 需要 --apply，且只能用于当前登录用户")
+    install(home, args.apply)
+    if args.enable:
+        subprocess.run([sys.executable, str(ROOT / "doctor.py"), "--session"], check=True)
+        subprocess.run(["systemctl", "--user", "daemon-reload"], check=True)
+        subprocess.run(
+            ["systemctl", "--user", "enable", "--now", "wallpaper-display-guard.service",
+             "monet-wallpaper.path", "wallpaper-workshop-sync.path", "wallpaper-health-guard.timer"],
+            check=True,
+        )

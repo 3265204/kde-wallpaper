@@ -272,12 +272,29 @@ if __name__ == '__main__':
     parser = argparse.ArgumentParser(description='Synchronize Steam Workshop wallpapers with KDE')
     parser.add_argument('--resume-current', action='store_true', help='resume the daily playlist at the currently selected Workshop wallpaper')
     parser.add_argument('--playlist-id', help='override the playlist ID from workshop-sync.json')
-    parser.add_argument('--list-playlists', action='store_true', help='list existing Wallpaper Engine playlists without changing them')
+    group = parser.add_mutually_exclusive_group()
+    group.add_argument('--list-playlists', action='store_true', help='list existing Wallpaper Engine playlists without changing them')
+    group.add_argument('--set-playlist', metavar='ID', help='save an existing playlist ID for subsequent synchronization')
     args = parser.parse_args()
     if args.list_playlists:
         data = json.loads(PLAYLIST_FILE.read_text())
         for playlist in data.get('playlists', []):
             print(f"{playlist.get('id', '')}\t{playlist.get('name', '')}")
+        raise SystemExit(0)
+    if args.set_playlist:
+        data = json.loads(PLAYLIST_FILE.read_text())
+        if not any(p.get('id') == args.set_playlist for p in data.get('playlists', [])):
+            parser.error('The requested playlist does not exist')
+        SYNC_CONFIG.parent.mkdir(parents=True, exist_ok=True)
+        with tempfile.NamedTemporaryFile(mode='w', encoding='utf-8', dir=SYNC_CONFIG.parent, prefix='.sync-', delete=False) as file:
+            temporary = Path(file.name)
+            json.dump({'playlist_id': args.set_playlist}, file, indent=2)
+            file.write('\n')
+        try:
+            os.replace(temporary, SYNC_CONFIG)
+        finally:
+            temporary.unlink(missing_ok=True)
+        print('Playlist configured.')
         raise SystemExit(0)
     playlist_id = configured_playlist_id(args.playlist_id)
     if not playlist_id:

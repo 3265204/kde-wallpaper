@@ -1,0 +1,8 @@
+ffmpeg
+kconfig
+libkscreen
+matugen
+plasma-workspace
+python
+qt6-tools
+steam
