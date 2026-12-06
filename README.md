@@ -27,7 +27,14 @@ KDE Plasma 6 的壁纸联动工具。使用 Wallpaper Engine 插件的 Workshop 
 sudo pacman -S --needed - < packages-arch.txt
 ```
 
-另行按照 [Wallpaper Engine 插件上游说明](https://github.com/CaptSilver/wallpaper-engine-kde-plugin) 安装插件并启用壁纸。可使用 `python doctor.py` 检查命令和插件，Plasma 会话内使用 `python doctor.py --session` 同时校验 D-Bus 接口。
+对于 x86_64 Arch，可直接安装 [CaptSilver 官方 v1.5 发布包](https://github.com/CaptSilver/wallpaper-engine-kde-plugin/releases/tag/v1.5)，安装程序会校验 SHA-256、包名与版本。已有插件会保留。
+
+```sh
+python install_plugin.py --verify  # 仅下载并校验
+python install_plugin.py --apply   # 安装
+```
+
+也可用 `--package /path/to/file.pkg.tar.zst` 指定已保存的同一官方包。若系统 ABI 和固定版本不再兼容，请按照 [插件上游说明](https://github.com/CaptSilver/wallpaper-engine-kde-plugin) 安装适用于新系统的版本。启用 Plasma 壁纸后可使用 `python doctor.py` 检查命令和插件，Plasma 会话内使用 `python doctor.py --session` 同时校验 D-Bus 接口。
 
 ```sh
 python install.py           # 预览
@@ -49,7 +56,7 @@ python install.py --apply   # 复制文件并保留已有配置
 python install.py --apply --enable
 ```
 
-也可以通过 [arch-dotfiles](https://github.com/3265204/arch-dotfiles) 的 bootstrap.py 联动安装并恢复个人主题和播放列表。
+也可以通过 [arch-dotfiles](https://github.com/3265204/arch-dotfiles) 的 `bootstrap.py --apply --full` 安装依赖，并在首次登录时自动启用壁纸服务。
 
 两个 path 单元监听默认 Steam 库 ~/.local/share/Steam。使用其他库时可启用相应的 `monet-wallpaper.timer`、`wallpaper-workshop-sync.timer` 或调整 path 单元。健康守护检测到连续两次主线程无响应时可能重启 plasmashell，含五分钟冷却。
 

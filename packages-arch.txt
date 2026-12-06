@@ -1,8 +1,10 @@
 ffmpeg
+gst-libav
 kconfig
 libkscreen
 matugen
 plasma-workspace
 python
+qt6-multimedia
 qt6-tools
 steam
