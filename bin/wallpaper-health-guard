@@ -1,0 +1,187 @@
+#!/usr/bin/env python3
+"""壁纸轮播健康守护。
+
+每 45 秒由 timer 触发一次，做三件事：
+
+1. 探测 plasmashell 主线程是否还能响应 QML 求值（正常 5~10ms）。
+   连续两次超过 PROBE_TIMEOUT 秒 = 桌面卡死，重启 plasma-plasmashell。
+2. 记录当前壁纸 id，变化时写一条切换日志 —— 出问题时能定位是哪张壁纸炸的。
+3. 重启带冷却，避免刮风暴。
+
+输出全部走 stdout/stderr，由 systemd 收进 journal。
+"""
+import json
+import pathlib
+import subprocess
+import sys
+import time
+
+PROBE_TIMEOUT = 6.0          # 单次探测超时（秒）。正常是毫秒级。
+CONFIRM_SAMPLES = 2          # 连续几次超时才判定卡死
+CONFIRM_GAP = 4.0            # 两次探测之间隔多久
+RESTART_COOLDOWN = 300.0     # 两次自动重启的最小间隔（秒）
+
+STATE_DIR = pathlib.Path.home() / ".local/state/wallpaper-guard"
+LAST_RESTART = STATE_DIR / "last-restart"
+LAST_WALLPAPER = STATE_DIR / "last-wallpaper"
+
+PLASMA_SHELL = "org.kde.plasmashell"
+PLASMA_PATH = "/PlasmaShell"
+PLASMA_IFACE = "org.kde.PlasmaShell"
+WEK_SERVICE = "com.github.captsilver.WallpaperEngine"
+WEK_PATH = "/WallpaperEngine"
+WEK_IFACE = "com.github.captsilver.WallpaperEngine"
+
+
+def now() -> str:
+    return time.strftime("%Y-%m-%d %H:%M:%S")
+
+
+def probe(timeout: float = PROBE_TIMEOUT) -> tuple[float, bool]:
+    """测一次 plasmashell 主线程响应。返回 (耗时秒, 是否成功)。"""
+    started = time.monotonic()
+    try:
+        result = subprocess.run(
+            ["qdbus6", PLASMA_SHELL, PLASMA_PATH, f"{PLASMA_IFACE}.evaluateScript",
+             'print("pong")'],
+            capture_output=True, text=True, timeout=timeout,
+        )
+        elapsed = time.monotonic() - started
+        return elapsed, result.returncode == 0 and "pong" in result.stdout
+    except subprocess.TimeoutExpired:
+        return timeout, False
+    except (OSError, subprocess.SubprocessError):
+        return timeout, False
+
+
+def wek(method: str, timeout: float = 5.0) -> str:
+    try:
+        result = subprocess.run(
+            ["qdbus6", WEK_SERVICE, WEK_PATH, f"{WEK_IFACE}.{method}"],
+            capture_output=True, text=True, timeout=timeout,
+        )
+        return result.stdout.strip() if result.returncode == 0 else ""
+    except (OSError, subprocess.SubprocessError):
+        return ""
+
+
+def read_stamp(path: pathlib.Path) -> float:
+    try:
+        return float(path.read_text().strip())
+    except (OSError, ValueError):
+        return 0.0
+
+
+def kick_monet(workshop_id: str) -> None:
+    """壁纸变了就让 monet 重新取色。
+
+    插件的播放列表轮播只改 QML 里的 wallpaper.configuration，不回写
+    desktop 的 KConfig 视图，所以 monet 自己读 current_desktop() 会一直
+    停在上一张壁纸。这里把 D-Bus 拿到的权威 id 交给它。
+
+    另外 monet-wallpaper.path 监听的是 appletsrc，轮播根本不写那个文件，
+    所以 path unit 不会触发 —— 由守护显式拉起 service。
+    service 通过异步请求启动，取色前由 display guard 检查屏幕状态。
+    """
+    try:
+        (pathlib.Path.home() / ".local/state/monet-wallpaper").mkdir(
+            parents=True, exist_ok=True)
+        (pathlib.Path.home() / ".local/state/monet-wallpaper/requested-id").write_text(
+            workshop_id + "\n")
+        subprocess.run(["systemctl", "--user", "start", "--no-block",
+                        "monet-wallpaper.service"],
+                       capture_output=True, text=True, timeout=10)
+        print(f"[{now()}] 已请求 monet 按 {workshop_id} 取色")
+    except (OSError, subprocess.SubprocessError) as error:
+        print(f"[{now()}] 触发 monet 失败: {error}", file=sys.stderr)
+
+
+def track_wallpaper() -> None:
+    """壁纸变化时记一条日志，并驱动配色跟随。
+
+    记日志方便复盘是哪一张触发的卡顿。
+    """
+    current = wek("CurrentWorkshopId")
+    if not current:
+        return
+    try:
+        previous = json.loads(LAST_WALLPAPER.read_text())
+    except (OSError, ValueError):
+        previous = {}
+    if previous.get("id") != current:
+        playlist = wek("CurrentPlaylistId")
+        print(f"[{now()}] 壁纸切换 {previous.get('id') or '(启动)'} → {current}"
+              f"  playlist={playlist or '-'}")
+        LAST_WALLPAPER.write_text(json.dumps({
+            "id": current, "playlist": playlist, "at": now(),
+        }, ensure_ascii=False) + "\n")
+        if previous.get("id"):
+            # 首次记录（启动那次）不触发取色，避免每次开机都白跑一遍。
+            kick_monet(current)
+
+
+def restart_desktop(elapsed: float) -> None:
+    last = read_stamp(LAST_RESTART)
+    since = time.time() - last
+    if last and since < RESTART_COOLDOWN:
+        print(f"[{now()}] 已判定卡死（探测 {elapsed:.1f}s），但距上次重启仅 "
+              f"{since:.0f}s < {RESTART_COOLDOWN:.0f}s，跳过重启")
+        return
+    try:
+        state = subprocess.run(
+            ["systemctl", "--user", "show", "plasma-plasmashell.service",
+             "--property=ActiveState", "--value"],
+            capture_output=True, text=True, timeout=10, check=True,
+        ).stdout.strip()
+        if state in {"activating", "deactivating", "reloading"}:
+            print(f"[{now()}] plasmashell 正在恢复（{state}），等待 systemd 完成")
+            return
+        print(f"[{now()}] 判定 plasmashell 卡死（探测 {elapsed:.1f}s），请求重启")
+        subprocess.run(
+            ["systemctl", "--user", "restart", "--no-block", "plasma-plasmashell.service"],
+            capture_output=True, text=True, timeout=10, check=True,
+        )
+        LAST_RESTART.write_text(str(time.time()) + "\n")
+        print(f"[{now()}] 重启任务已提交，后续探测确认是否恢复")
+    except (OSError, subprocess.SubprocessError) as error:
+        details = getattr(error, "stderr", None) or str(error)
+        print(f"[{now()}] 重启请求失败: {details.strip()}", file=sys.stderr)
+
+
+def display_ready() -> bool:
+    display_guard = pathlib.Path.home() / ".local/bin/wallpaper-display-guard"
+    try:
+        return subprocess.run([str(display_guard), "--ready"], timeout=6).returncode == 0
+    except (OSError, subprocess.SubprocessError):
+        return False
+
+
+def main() -> int:
+    STATE_DIR.mkdir(parents=True, exist_ok=True)
+    if not display_ready():
+        return 0
+
+    elapsed, ok = probe()
+    if ok and elapsed < PROBE_TIMEOUT:
+        track_wallpaper()
+        if elapsed > 1.0:
+            print(f"[{now()}] 主线程偏慢但仍在响应: {elapsed * 1000:.0f} ms")
+        return 0
+
+    print(f"[{now()}] 首次探测失败/超时（{elapsed:.1f}s），确认中…")
+    for attempt in range(1, CONFIRM_SAMPLES):
+        time.sleep(CONFIRM_GAP)
+        elapsed, ok = probe()
+        if ok and elapsed < PROBE_TIMEOUT:
+            print(f"[{now()}] 第 {attempt + 1} 次探测恢复正常（{elapsed * 1000:.0f} ms），不重启")
+            track_wallpaper()
+            return 0
+        print(f"[{now()}] 第 {attempt + 1} 次探测仍失败（{elapsed:.1f}s）")
+
+    if display_ready():
+        restart_desktop(elapsed)
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())

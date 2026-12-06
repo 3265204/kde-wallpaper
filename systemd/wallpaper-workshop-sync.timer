@@ -1,0 +1,11 @@
+[Unit]
+Description=Automatically include new Steam Workshop wallpapers in KDE
+
+[Timer]
+OnStartupSec=30s
+OnUnitActiveSec=2min
+AccuracySec=10s
+Unit=wallpaper-workshop-sync.service
+
+[Install]
+WantedBy=timers.target

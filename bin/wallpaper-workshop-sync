@@ -1,0 +1,289 @@
+#!/usr/bin/env python3
+"""Keep the KDE Wallpaper Engine library and daily playlist in sync with Steam."""
+import base64
+import argparse
+import fcntl
+import json
+import os
+from pathlib import Path
+import re
+import subprocess
+import tempfile
+import time
+from urllib.parse import unquote, urlparse
+
+HOME = Path.home()
+PLAYLIST_FILE = HOME / '.config/wekde/playlists.json'
+SYNC_CONFIG = HOME / '.config/kde-wallpaper/workshop-sync.json'
+STATE_DIR = HOME / '.local/state/wekde'
+STATE_FILE = STATE_DIR / 'workshop-sync.json'
+PLUGIN = 'com.github.captsilver.wallpaperEngineKde'
+COMMON_QML = Path('plasma/wallpapers') / PLUGIN / 'contents/ui/Common.qml'
+DEFAULT_LIBRARY = HOME / '.local/share/Steam'
+PLASMA = ['qdbus6', 'org.kde.plasmashell', '/PlasmaShell', 'org.kde.PlasmaShell.evaluateScript']
+
+
+def evaluate(script):
+    result = subprocess.run([*PLASMA, script], capture_output=True, text=True, timeout=15)
+    if result.returncode:
+        raise RuntimeError('Plasma session is not available')
+    return result.stdout.strip()
+
+
+def desktop_configs():
+    script = '''var configs=[];
+    for (var desktop of desktops()) {
+        if (desktop.wallpaperPlugin !== "com.github.captsilver.wallpaperEngineKde") continue;
+        desktop.currentConfigGroup=["Wallpaper","com.github.captsilver.wallpaperEngineKde","General"];
+        configs.push({id:desktop.id, library:desktop.readConfig("SteamLibraryPath", ""),
+          custom:desktop.readConfig("CustomConf", ""), filter:desktop.readConfig("FilterStr", ""),
+          active:desktop.readConfig("ActivePlaylistId", ""), workshop:desktop.readConfig("WallpaperWorkShopId", ""),
+          reload:Number(desktop.readConfig("PlaylistsReloadSeq",0))});
+    } print(JSON.stringify(configs));'''
+    return json.loads(evaluate(script))
+
+
+def library_path(value):
+    if not value:
+        return DEFAULT_LIBRARY
+    expanded = os.path.expandvars(value)
+    parsed = urlparse(expanded)
+    path = Path(unquote(parsed.path if parsed.scheme == 'file' else expanded)).expanduser()
+    if not path.is_absolute():
+        raise RuntimeError('Steam library path is not absolute')
+    return path
+
+
+def playable_projects(folder, steam=False):
+    if not folder.is_dir():
+        return set()
+    found = set()
+    for directory in folder.iterdir():
+        if not directory.is_dir() or directory.is_symlink() or (steam and not directory.name.isdigit()):
+            continue
+        try:
+            project = json.loads((directory / 'project.json').read_text(encoding='utf-8-sig'))
+            kind = str(project.get('type', '')).lower()
+            if kind not in {'scene', 'video', 'web'}:
+                continue
+            filename = project.get('file')
+            if not isinstance(filename, str) or not filename or Path(filename).is_absolute():
+                continue
+            target = (directory / filename).resolve()
+            if not target.is_relative_to(directory.resolve()):
+                continue
+            candidates = [target]
+            if kind == 'scene':
+                candidates.extend(directory.glob('*.pkg'))
+            if any(p.is_file() and p.stat().st_size > 0 and p.resolve().is_relative_to(directory.resolve()) for p in candidates):
+                found.add(directory.name)
+        except (OSError, ValueError, TypeError):
+            continue
+    return found
+
+
+def sync_playlist(path, installed, playlist_id, first=None):
+    original = path.read_bytes()
+    data = json.loads(original)
+    if data.get('version') != 1:
+        raise RuntimeError('Unsupported playlist schema')
+    playlist = next((p for p in data.get('playlists', []) if p.get('id') == playlist_id), None)
+    if playlist is None:
+        raise RuntimeError('The configured daily playlist no longer exists')
+    if not installed:
+        print('No complete Workshop wallpapers found; waiting for Steam to finish.')
+        return False
+    old = [item['workshop_id'] for item in playlist['items']]
+    remaining = list(dict.fromkeys(item for item in old if item in installed))
+    added = sorted(installed.difference(remaining), key=int)
+    new = remaining + added
+    if first in new:
+        index = new.index(first)
+        new = new[index:] + new[:index]
+    if old == new:
+        return False
+    playlist['items'] = [{'workshop_id': item} for item in new]
+    playlist['modified'] = int(time.time())
+    temporary = None
+    try:
+        with tempfile.NamedTemporaryFile(mode='w', encoding='utf-8', dir=path.parent, prefix='.workshop-sync-', delete=False) as f:
+            temporary = Path(f.name)
+            json.dump(data, f, ensure_ascii=False, indent=4)
+            f.write('\n')
+        os.chmod(temporary, path.stat().st_mode & 0o777)
+        if path.read_bytes() != original:
+            raise RuntimeError('The playlist changed while syncing; will retry next run')
+        os.replace(temporary, path)
+    finally:
+        if temporary is not None and temporary.exists():
+            temporary.unlink()
+    print(f'Playlist updated: +{len(added)}, -{len(set(old) - installed)}, now {len(new)} wallpapers.')
+    return True
+
+
+def filter_settings(defaults_source, old_filter, old_custom, visible, playlist_count=0):
+    rows = re.findall(r'ListElement\s*\{[^}]*\btype:\s*"([^"]+)"[^}]*\bdef:\s*([01])', defaults_source)
+    if not rows or rows[0][0] != 'favor':
+        raise RuntimeError('Unsupported wallpaper filter layout')
+    defaults = ''.join(bit for _, bit in rows) + '0' * playlist_count
+    if re.fullmatch(r'[01]+', old_filter) and len(old_filter) >= len(rows):
+        bits = old_filter.ljust(len(defaults), '0')
+    else:
+        bits = defaults
+    new_filter = '1' + bits[1:]
+    if old_custom:
+        custom = json.loads(base64.b64decode(old_custom, validate=True).decode('utf-8'))
+        if not isinstance(custom, dict):
+            raise RuntimeError('Invalid wallpaper favorites configuration')
+    else:
+        custom = {}
+    if set(custom.get('favor', [])) != visible:
+        custom['favor'] = sorted(visible)
+        new_custom = base64.b64encode(json.dumps(custom, ensure_ascii=True, separators=(',', ':')).encode()).decode()
+    else:
+        new_custom = old_custom
+    return new_filter, new_custom
+
+
+def steam_playlist_count(library):
+    path = library / 'steamapps/common/wallpaper_engine/config.json'
+    try:
+        data = json.loads(path.read_text(encoding='utf-8-sig'))
+        return len(data.get('steamuser', {}).get('general', {}).get('playlists', []))
+    except (OSError, ValueError, TypeError, AttributeError):
+        return 0
+
+
+def apply_config(desktop, new_filter, new_custom, changed):
+    if (new_filter, new_custom) == (desktop['filter'], desktop['custom']) and not changed:
+        return
+    params = json.dumps({'id': desktop['id'], 'filter': desktop['filter'], 'custom': desktop['custom'],
+                         'newFilter': new_filter, 'newCustom': new_custom, 'reload': changed}, ensure_ascii=True)
+    script = f'''var p={params}; var d=desktopById(p.id);
+    if (d && d.wallpaperPlugin === "{PLUGIN}") {{
+      d.currentConfigGroup=["Wallpaper","{PLUGIN}","General"];
+      if(d.readConfig("FilterStr","") === p.filter && d.readConfig("CustomConf","") === p.custom) {{
+        if(p.newCustom !== p.custom) d.writeConfig("CustomConf",p.newCustom);
+        if(p.newFilter !== p.filter) d.writeConfig("FilterStr",p.newFilter);
+      }}
+      if(p.reload) d.writeConfig("PlaylistsReloadSeq",Number(d.readConfig("PlaylistsReloadSeq",0))+1);
+      print("Wallpaper desktop configuration synchronized");
+    }}'''
+    result = evaluate(script)
+    if result:
+        print(result)
+
+
+def resume_playlist(desktop, playlist_id):
+    params = json.dumps({'id': desktop['id'], 'workshop': desktop['workshop'], 'playlist': playlist_id}, ensure_ascii=True)
+    script = f'''var p={params}; var d=desktopById(p.id);
+    if (d && d.wallpaperPlugin === "{PLUGIN}") {{
+      d.currentConfigGroup=["Wallpaper","{PLUGIN}","General"];
+      if(!d.readConfig("ActivePlaylistId","") && d.readConfig("WallpaperWorkShopId","") === p.workshop) {{
+        d.writeConfig("ActivePlaylistId",p.playlist);
+        print("Daily playlist resumed at the selected wallpaper");
+      }}
+    }}'''
+    result = evaluate(script)
+    if result:
+        print(result)
+
+
+def recorded_desktops():
+    try:
+        return json.loads(STATE_FILE.read_text())
+    except (OSError, ValueError):
+        return {}
+
+
+def save_desktops(desktops, previous):
+    current = {str(d['id']): {'active': d['active'], 'workshop': d['workshop']} for d in desktops}
+    if current != previous:
+        temp = STATE_FILE.with_suffix('.tmp')
+        temp.write_text(json.dumps(current) + '\n')
+        temp.replace(STATE_FILE)
+
+
+def configured_playlist_id(override=None):
+    if override:
+        return override
+    try:
+        value = json.loads(SYNC_CONFIG.read_text()).get('playlist_id')
+    except (OSError, ValueError, AttributeError):
+        return None
+    return value if isinstance(value, str) and value.strip() else None
+
+
+def plugin_defaults():
+    data_home = Path(os.environ.get('XDG_DATA_HOME') or HOME / '.local/share')
+    data_dirs = [Path(path) for path in os.environ.get('XDG_DATA_DIRS', '/usr/local/share:/usr/share').split(':') if path]
+    for directory in [data_home, *data_dirs]:
+        candidate = directory / COMMON_QML
+        if candidate.is_file():
+            return candidate.read_text()
+    raise RuntimeError('Cannot find Wallpaper Engine Common.qml in the XDG data directories')
+
+
+def main(playlist_id, force_resume=False):
+    try:
+        desktops = desktop_configs()
+    except (RuntimeError, subprocess.TimeoutExpired, ValueError):
+        print('Plasma wallpaper plugin is not ready; retrying on the next run.')
+        return
+    if not desktops:
+        print('Wallpaper Engine is not currently active.')
+        return
+    installed = set()
+    visible_by_desktop = []
+    previous = recorded_desktops()
+    resume = []
+    for desktop in desktops:
+        library = library_path(desktop['library'])
+        root = library / 'steamapps/workshop/content/431960'
+        if not root.is_dir():
+            raise RuntimeError(f'Steam Wallpaper Engine Workshop directory is unavailable: {root}')
+        workshop = playable_projects(root, steam=True)
+        installed.update(workshop)
+        local = playable_projects(library / 'steamapps/common/wallpaper_engine/projects/myprojects')
+        visible_by_desktop.append((desktop, library, workshop | local))
+        old = previous.get(str(desktop['id']), {})
+        manually_changed = old.get('active') == playlist_id and old.get('workshop') != desktop['workshop']
+        if not desktop['active'] and desktop['workshop'] in workshop and (force_resume or manually_changed):
+            resume.append(desktop)
+    selections = {d['workshop'] for d in resume}
+    if len(selections) > 1:
+        print('Different monitor selections; leaving their playback states as selected.')
+        resume = []
+    first = resume[0]['workshop'] if resume else None
+    changed = sync_playlist(PLAYLIST_FILE, installed, playlist_id, first)
+    defaults = plugin_defaults()
+    for desktop, library, visible in visible_by_desktop:
+        if not visible:
+            continue
+        new_filter, new_custom = filter_settings(defaults, desktop['filter'], desktop['custom'], visible, steam_playlist_count(library))
+        apply_config(desktop, new_filter, new_custom, changed)
+    for desktop in resume:
+        resume_playlist(desktop, playlist_id)
+    save_desktops(desktop_configs(), previous)
+    print(f'Workshop wallpapers available: {len(installed)}.')
+
+
+if __name__ == '__main__':
+    parser = argparse.ArgumentParser(description='Synchronize Steam Workshop wallpapers with KDE')
+    parser.add_argument('--resume-current', action='store_true', help='resume the daily playlist at the currently selected Workshop wallpaper')
+    parser.add_argument('--playlist-id', help='override the playlist ID from workshop-sync.json')
+    parser.add_argument('--list-playlists', action='store_true', help='list existing Wallpaper Engine playlists without changing them')
+    args = parser.parse_args()
+    if args.list_playlists:
+        data = json.loads(PLAYLIST_FILE.read_text())
+        for playlist in data.get('playlists', []):
+            print(f"{playlist.get('id', '')}\t{playlist.get('name', '')}")
+        raise SystemExit(0)
+    playlist_id = configured_playlist_id(args.playlist_id)
+    if not playlist_id:
+        print(f'Configure playlist_id in {SYNC_CONFIG} before enabling Workshop synchronization.')
+        raise SystemExit(0)
+    STATE_DIR.mkdir(mode=0o700, parents=True, exist_ok=True)
+    with (STATE_DIR / 'workshop-sync.lock').open('a') as lock:
+        fcntl.flock(lock, fcntl.LOCK_EX)
+        main(playlist_id, args.resume_current)

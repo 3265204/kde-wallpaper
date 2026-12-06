@@ -1,0 +1,10 @@
+[Unit]
+Description=Detect wallpaper-rotation desktop stalls and recover plasmashell
+After=plasma-plasmashell.service
+
+[Service]
+Type=oneshot
+ExecStart=%h/.local/bin/wallpaper-health-guard
+Nice=15
+IOSchedulingClass=idle
+TimeoutStartSec=5min

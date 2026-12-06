@@ -1,0 +1,13 @@
+[Unit]
+Description=Pause wallpaper rotation during display power-off and wake transitions
+After=plasma-plasmashell.service
+PartOf=graphical-session.target
+
+[Service]
+Type=simple
+ExecStart=%h/.local/bin/wallpaper-display-guard
+Restart=on-failure
+RestartSec=3s
+
+[Install]
+WantedBy=graphical-session.target

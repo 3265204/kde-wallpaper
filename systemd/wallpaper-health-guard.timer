@@ -1,0 +1,11 @@
+[Unit]
+Description=Check wallpaper rotation health every 45s
+
+[Timer]
+OnStartupSec=60s
+OnUnitActiveSec=45s
+AccuracySec=5s
+Unit=wallpaper-health-guard.service
+
+[Install]
+WantedBy=timers.target

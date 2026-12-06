@@ -1,0 +1,140 @@
+#!/usr/bin/env python3
+"""Pause Wallpaper Engine across KDE Wayland display power transitions."""
+import argparse
+import json
+from pathlib import Path
+import re
+import subprocess
+import time
+
+STATE = Path.home() / '.local/state/wallpaper-guard'
+PHASE = STATE / 'display-phase'
+LAST_WALLPAPER = STATE / 'last-wallpaper'
+PLAYLISTS = Path.home() / '.config/wekde/playlists.json'
+MONET = Path.home() / '.local/state/monet-wallpaper'
+WEK = ['qdbus6', 'com.github.captsilver.WallpaperEngine', '/WallpaperEngine',
+       'com.github.captsilver.WallpaperEngine.']
+POLL_SECONDS = 2
+WAKE_GRACE = 15
+
+
+def screen_on():
+    try:
+        result = subprocess.run(['kscreen-doctor', '--dpms', 'show'],
+                                capture_output=True, text=True, timeout=4, check=True)
+        modes = re.findall(r'^dpms mode for screen .+: (\w+)\s*$', result.stdout, re.M)
+        return bool(modes) and 'on' in modes
+    except (OSError, subprocess.SubprocessError):
+        return False
+
+
+def phase():
+    try:
+        return PHASE.read_text().strip()
+    except OSError:
+        return ''
+
+
+def set_phase(value):
+    if phase() == value:
+        return
+    temporary = PHASE.with_suffix('.tmp')
+    temporary.write_text(value + '\n')
+    temporary.replace(PHASE)
+    print(f'Display state: {value}', flush=True)
+
+
+def ready():
+    return phase() == 'ready' and screen_on()
+
+
+def wek(method):
+    return subprocess.run([*WEK[:-1], WEK[-1] + method], capture_output=True,
+                          text=True, timeout=5, check=True).stdout.strip()
+
+
+def overdue():
+    """If the existing playlist was due during the dark period, advance once."""
+    try:
+        current = wek('CurrentWorkshopId')
+        playlist_id = wek('CurrentPlaylistId')
+        record = json.loads(LAST_WALLPAPER.read_text())
+        if record.get('id') != current or record.get('playlist') != playlist_id:
+            return False
+        playlist = next(p for p in json.loads(PLAYLISTS.read_text())['playlists']
+                        if p['id'] == playlist_id)
+        changed_at = time.mktime(time.strptime(record['at'], '%Y-%m-%d %H:%M:%S'))
+        return len(playlist['items']) > 1 and time.time() - changed_at >= playlist['interval_min'] * 60
+    except (OSError, ValueError, KeyError, TypeError, StopIteration, subprocess.SubprocessError):
+        return False
+
+
+def run_deferred():
+    deferred = MONET / 'deferred-display'
+    if not deferred.exists():
+        return
+    try:
+        current = wek('CurrentWorkshopId')
+        if current.isdigit():
+            (MONET / 'requested-id').write_text(current + '\n')
+        subprocess.run(['systemctl', '--user', 'start', '--no-block', 'monet-wallpaper.service'],
+                       capture_output=True, text=True, timeout=10, check=True)
+        deferred.unlink(missing_ok=True)
+    except (OSError, subprocess.SubprocessError) as error:
+        print(f'Deferred palette retry failed: {error}', flush=True)
+
+
+def monitor():
+    paused = phase() in {'off', 'waking'}
+    wake_started = None
+    last_pause = 0.0
+    while True:
+        now = time.monotonic()
+        if not screen_on():
+            set_phase('off')
+            wake_started = None
+            if not paused or now - last_pause >= 15:
+                try:
+                    wek('Pause')
+                    if not paused:
+                        print('Wallpaper rendering and rotation paused.', flush=True)
+                    paused = True
+                except (OSError, subprocess.SubprocessError):
+                    pass
+                last_pause = now
+        elif paused or phase() != 'ready':
+            if wake_started is None:
+                wake_started = now
+                set_phase('waking')
+            if now - wake_started >= WAKE_GRACE and screen_on():
+                try:
+                    if paused:
+                        due = overdue()
+                        if not screen_on():
+                            continue
+                        if due:
+                            wek('Next')
+                            print('Applied overdue wallpaper rotation after waking.', flush=True)
+                        if not screen_on():
+                            continue
+                        wek('Resume')
+                        paused = False
+                        print('Wallpaper rendering and rotation resumed.', flush=True)
+                    set_phase('ready')
+                    wake_started = None
+                    run_deferred()
+                except (OSError, subprocess.SubprocessError):
+                    pass
+        elif (MONET / 'deferred-display').exists():
+            run_deferred()
+        time.sleep(POLL_SECONDS)
+
+
+if __name__ == '__main__':
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument('--ready', action='store_true', help='exit successfully if the display is ready')
+    args = parser.parse_args()
+    STATE.mkdir(parents=True, exist_ok=True)
+    if args.ready:
+        raise SystemExit(0 if ready() else 1)
+    monitor()

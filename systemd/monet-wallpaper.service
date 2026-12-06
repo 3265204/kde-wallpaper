@@ -1,0 +1,9 @@
+[Unit]
+Description=Cache Steam wallpaper palettes and apply Material You colors to KDE
+
+[Service]
+Type=oneshot
+ExecStart=%h/.local/bin/monet-wallpaper
+Nice=10
+IOSchedulingClass=idle
+TimeoutStartSec=5min

@@ -1,0 +1,7 @@
+[Unit]
+Description=Synchronize Workshop wallpapers with the KDE daily playlist
+
+[Service]
+Type=oneshot
+ExecStart=%h/.local/bin/wallpaper-workshop-sync
+Nice=10
